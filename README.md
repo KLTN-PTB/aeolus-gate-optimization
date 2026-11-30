@@ -21,6 +21,7 @@ Hệ thống **dự báo độ trễ chuyến bay** (Arrival/Departure) kết h�
 - [Hướng dẫn chạy demo Web Dashboard](#hướng-dẫn-chạy-demo-web-dashboard)
 - [Hợp đồng dữ liệu đầu vào](#hợp-đồng-dữ-liệu-đầu-vào)
 - [Hai profile mô hình & Giải thích TreeSHAP](#hai-profile-mô-hình--giải-thích-treeshap)
+- [Kết quả đánh giá các mô hình dự đoán](#kết-quả-đánh-giá-các-mô-hình-dự-đoán)
 - [Tối ưu hóa phân cổng, Benchmark & Monte Carlo](#tối-ưu-hóa-phân-cổng-benchmark--monte-carlo)
 - [API Backend & Giao diện Streamlit](#api-backend--giao-diện-streamlit)
 - [Phụ thuộc, Kiểm thử & Xác minh](#phụ-thuộc-kiểm-thử--xác-minh)
@@ -224,6 +225,67 @@ Dự án đóng gói sẵn hai profile dự báo, được quản lý và xác m
 * **Ngưỡng cảnh báo trễ ≥ 15 phút**: Sử dụng xác suất hiệu chuẩn và ngưỡng riêng đã chọn từ dự đoán ngoài mẫu năm 2022 (`0.2120` cho chuyến đến, `0.2124` cho chuyến đi) — **không** mặc định dùng ngưỡng `0.5` và không thay bằng so sánh phút trễ hồi quy.
 * **Bảng đối chiếu 16 mô hình**: Hiển thị kết quả đánh giá lịch sử trên tập kiểm định **năm 2023**, không phải điểm đánh giá của file người dùng vừa upload.
 * **Giải thích TreeSHAP**: Tính trực tiếp trên các checkpoint XGBoost của profile đề cương (hồi quy giải thích theo phút trễ có dấu; phân loại giải thích theo log-odds trước hiệu chỉnh xác suất).
+
+---
+
+## Kết quả đánh giá các mô hình dự đoán
+
+> [!NOTE]
+> Các bảng dưới đây trích xuất trực tiếp từ hai nguồn bằng chứng đóng gói trong repo: [active_profile.json](artifacts/thesis_completion/active_profile.json) (đánh giá lịch sử năm **2023** — `historical_2023_already_seen`, được hiển thị qua `/api/model-comparison`) và [regression_metrics.csv](artifacts/remediation/ml_validation/regression_metrics.csv) (đánh giá OOF 4-fold & 2023 cho các baseline). Đây là kết quả đánh giá lịch sử, không phải điểm đánh giá của file người dùng vừa upload.
+
+### 1. Bộ 16 mô hình Profile Đề cương (Tập kiểm định lịch sử 2023)
+
+#### Phân loại trễ ≥ 15 phút — Chuyến đến (`DEST = ATL`, `n = 332.741`, tỷ lệ trễ `16.70%`)
+
+| Mô hình | Ngưỡng (`threshold`) | ROC-AUC | PR-AUC (`AP`) | F1 | Precision | Recall | Brier Score |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Linear (`arrival_classification_linear`) | `0.1830` | `0.6580` | `0.2851` | `0.3442` | `0.2307` | `0.6778` | `0.1332` |
+| Random Forest (`arrival_classification_random_forest`) | `0.2245` | `0.6765` | `0.3126` | **`0.3569`** | **`0.2429`** | `0.6720` | `0.1358` |
+| **XGBoost (`arrival_classification_xgboost`)** *(Active)* | `0.2120` | `0.6757` | `0.3143` | `0.3520` | `0.2355` | `0.6961` | `0.1358` |
+| Stacking (`arrival_classification_stacking`) | `0.2091` | **`0.6803`** | **`0.3209`** | `0.3526` | `0.2335` | **`0.7199`** | `0.1362` |
+
+#### Hồi quy phút trễ có dấu — Chuyến đến (`DEST = ATL`, `n = 332.741`)
+
+| Mô hình | MAE (phút) | RMSE (phút) | $R^2$ |
+| :--- | :---: | :---: | :---: |
+| Linear (`arrival_regression_linear`) | **`22.7144`** | `55.0307` | `0.0112` |
+| Random Forest (`arrival_regression_random_forest`) | `24.5152` | `55.0114` | `0.0119` |
+| **XGBoost (`arrival_regression_xgboost`)** *(Active)* | `23.7854` | **`54.7394`** | **`0.0217`** |
+| Stacking (`arrival_regression_stacking`) | `22.9593` | `54.9590` | `0.0138` |
+
+#### Phân loại trễ ≥ 15 phút — Chuyến đi (`ORIGIN = ATL`, `n = 332.734`, tỷ lệ trễ `20.63%`)
+
+| Mô hình | Ngưỡng (`threshold`) | ROC-AUC | PR-AUC (`AP`) | F1 | Precision | Recall | Brier Score |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Linear (`departure_classification_linear`) | `0.1904` | `0.6415` | `0.3220` | `0.3833` | `0.2672` | **`0.6783`** | `0.1564` |
+| Random Forest (`departure_classification_random_forest`) | `0.2020` | `0.6705` | `0.3589` | `0.4064` | `0.3010` | `0.6256` | `0.1527` |
+| **XGBoost (`departure_classification_xgboost`)** *(Active)* | `0.2124` | **`0.6763`** | **`0.3663`** | **`0.4100`** | `0.3087` | `0.6105` | **`0.1518`** |
+| Stacking (`departure_classification_stacking`) | `0.2197` | `0.6706` | `0.3633` | `0.4075` | **`0.3092`** | `0.5975` | `0.1524` |
+
+#### Hồi quy phút trễ có dấu — Chuyến đi (`ORIGIN = ATL`, `n = 332.734`)
+
+| Mô hình | MAE (phút) | RMSE (phút) | $R^2$ |
+| :--- | :---: | :---: | :---: |
+| Linear (`departure_regression_linear`) | `17.9320` | `43.3136` | `0.0189` |
+| Random Forest (`departure_regression_random_forest`) | `17.9618` | `43.3784` | `0.0160` |
+| **XGBoost (`departure_regression_xgboost`)** *(Active)* | **`17.5585`** | **`43.0056`** | **`0.0328`** |
+| Stacking (`departure_regression_stacking`) | `17.7453` | `43.2135` | `0.0234` |
+
+### 2. Đối chiếu mô hình Baseline (OOF 4-fold & Selection 2023)
+
+Trích từ [regression_metrics.csv](artifacts/remediation/ml_validation/regression_metrics.csv):
+
+| Tác vụ & Tập đánh giá | Mô hình (`model_id`) | Họ mô hình | MAE (phút) | RMSE (phút) | Bias (phút) | Tail MAE ($\ge 15\text{m}$) |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: |
+| `core_arrival` (`oof_4_fold_macro`) | `baseline_zero` | `constant_zero` | `19.4179` | `44.8685` | `1.0134` | `70.6956` |
+| `core_arrival` (`oof_4_fold_macro`) | `baseline_median` | `constant_median` | `16.7576` | `45.7483` | `-8.9866` | `80.6956` |
+| `core_arrival` (`oof_4_fold_macro`) | `arrival_linear_baseline_v1` | `linear` | `20.2421` | `45.5664` | `0.9551` | `70.5936` |
+| `core_arrival` (`oof_4_fold_macro`) | `arrival_random_forest_baseline_v1` | `random_forest` | `19.7430` | `45.1968` | `0.9295` | `70.1505` |
+| `core_arrival` (`oof_4_fold_macro`) | `arrival_hist_gradient_boosting_baseline_v1` | `hist_gradient_boosting` | `19.4320` | `45.1183` | `0.5628` | `70.8923` |
+| `core_arrival` (`oof_4_fold_macro`) | `arrival_xgboost_baseline_v1` | `xgboost` | `20.2180` | `45.5967` | `0.9084` | `70.1053` |
+| `core_arrival` (`oof_4_fold_macro`) | `arrival_weighted_ensemble_v1` | `ensemble` | `19.6200` | `45.1638` | `0.8864` | `70.5716` |
+| `core_departure` (`development_selection_2023`) | `departure_ridge_baseline_v1` | `linear` | `17.9446` | `43.3079` | `-3.0923` | `49.8292` |
+| `core_departure` (`development_selection_2023`) | `departure_xgboost_baseline_v1` | `xgboost` | `17.6017` | `43.0005` | `-3.0063` | `48.9086` |
 
 ---
 
