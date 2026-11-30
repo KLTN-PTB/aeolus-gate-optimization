@@ -1,258 +1,339 @@
-# Aeolus Dashboard
+# Aeolus Gate Optimization
 
-Nhánh phát hành: `release/dashboard-portable-20261022`. Ứng dụng dự báo độ trễ
-chuyến bay và tối ưu phân cổng tại sân bay ATL, gồm dashboard web React/FastAPI
-và dashboard Streamlit chạy độc lập.
+[![Python 3.11](https://img.shields.io/badge/Python-3.11%20(64--bit)-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![React 19](https://img.shields.io/badge/Frontend-React%2019%20%2B%20Vite%206-61DAFB?logo=react&logoColor=black)](https://react.dev/)
+[![OR-Tools](https://img.shields.io/badge/Solver-OR--Tools%20CP--SAT-4285F4)](https://developers.google.com/optimization)
+[![Streamlit](https://img.shields.io/badge/Dashboard-Streamlit-FF4B4B?logo=streamlit&logoColor=white)](https://streamlit.io/)
 
-Bản phát hành chứa mã nguồn, mô hình đã lưu, dữ liệu demo và các bảng nhỏ phục vụ
-giao diện Streamlit. Dữ liệu huấn luyện đầy đủ, báo cáo nghiên cứu, ZIP kết quả,
-notebook và bản sao lưu không được đóng gói. Có thể chạy suy luận và demo mà
-không tải checkpoint riêng hoặc huấn luyện lại.
+Hệ thống **dự báo độ trễ chuyến bay** (Arrival/Departure) kết hợp **mô phỏng lượt quay đầu** và **tối ưu hóa phân cổng** tại sân bay quốc tế **Hartsfield–Jackson Atlanta (ATL)**. Dự án tích hợp đầy đủ engine lõi bằng Python (`src/`), ứng dụng web **FastAPI + React/TypeScript** (`web_dashboard/`) và dashboard **Streamlit** độc lập (`dashboard/`).
 
-## 1. Cài đặt và chạy trên Windows
+> [!NOTE]
+> Bản phát hành hiện tại trên nhánh `main` (hợp nhất từ `release/dashboard-portable-20261022`) đóng gói sẵn mã nguồn, **25 checkpoint `.joblib`** (19 legacy + 6 profile đề cương), 3 model JSON legacy, dữ liệu demo và các bảng kịch bản phục vụ giao diện. Có thể cài đặt và chạy suy luận, tối ưu hóa và mô phỏng Monte Carlo ngay lập tức mà **không cần tải checkpoint ngoài hoặc huấn luyện lại**. Dữ liệu huấn luyện lịch sử toàn bộ, báo cáo nghiên cứu nội bộ và notebook không được đưa vào gói phát hành Git này.
 
-Cần Git, Python **3.11 64-bit** và Node.js **22 trở lên** kèm npm. Lần setup đầu
-cần Internet để cài thư viện Python và frontend. Sau khi cài các công cụ này,
-mở lại PowerShell để cập nhật PATH.
+---
+
+## Mục lục
+
+- [Tổng quan kiến trúc](#tổng-quan-kiến-trúc)
+- [Cấu trúc thư mục](#cấu-trúc-thư-mục)
+- [Cài đặt nhanh trên Windows](#cài-đặt-nhanh-trên-windows)
+- [Hướng dẫn chạy demo Web Dashboard](#hướng-dẫn-chạy-demo-web-dashboard)
+- [Hợp đồng dữ liệu đầu vào](#hợp-đồng-dữ-liệu-đầu-vào)
+- [Hai profile mô hình & Giải thích TreeSHAP](#hai-profile-mô-hình--giải-thích-treeshap)
+- [Tối ưu hóa phân cổng, Benchmark & Monte Carlo](#tối-ưu-hóa-phân-cổng-benchmark--monte-carlo)
+- [API Backend & Giao diện Streamlit](#api-backend--giao-diện-streamlit)
+- [Phụ thuộc, Kiểm thử & Xác minh](#phụ-thuộc-kiểm-thử--xác-minh)
+- [Xử lý sự cố thường gặp](#xử-lý-sự-cố-thường-gặp)
+
+---
+
+## Tổng quan kiến trúc
+
+Hệ thống vận hành theo chu trình khép kín **Dự báo → Ghép lượt & Mô phỏng → Tối ưu phân cổng → Kiểm định ràng buộc độc lập**:
+
+```mermaid
+flowchart LR
+  subgraph UI["Giao diện người dùng"]
+    R["React 19 + Vite 6<br/>(web_dashboard/frontend)"]
+    S["Streamlit App<br/>(dashboard/app.py)"]
+  end
+
+  subgraph Runtime["Web Backend (FastAPI + Worker)"]
+    API["FastAPI API<br/>(web_dashboard/app.py)"]
+    NORM["Chuẩn hóa & Kiểm tra Parquet<br/>(normalization.py, schedule_validation.py)"]
+    PIPE["Job Worker & Pipeline<br/>(worker.py, pipeline.py)"]
+    EXP["Benchmark & Monte Carlo<br/>(experiments.py, experiment_worker.py)"]
+    STORE["SQLite Store & Export ZIP<br/>(storage.py, exports.py)"]
+  end
+
+  subgraph Core["Engine lõi (src/)"]
+    DATA["Data & Access Guard<br/>(src/data/, src/features/)"]
+    MODEL["Model Profiles & TreeSHAP<br/>(legacy_native / thesis_xgboost)"]
+    SIM["Turn Pairing & Simulation<br/>(DualTurnEngine, NativeDualCorePipeline)"]
+    OPT["Gate Solvers<br/>(Greedy, CP-SAT, SA, Hybrid)"]
+    VERIFY["Independent Verifier<br/>(verify_hard_constraints_independently)"]
+  end
+
+  R --> API
+  API --> NORM --> PIPE
+  PIPE --> MODEL --> SIM --> OPT --> VERIFY --> STORE --> R
+  API --> EXP --> OPT
+  S --> DATA
+  S --> SIM
+  S --> OPT
+```
+
+### Các thực thể lõi của hệ thống
+
+* **Miền bài toán tối ưu (`src/optimization/domain.py`)**: `Flight`, `Gate`, `GateResourceType` (cổng chính / bãi xa / bãi tràn), `FlightTimeWindow`, `GateAssignment`, `OptimizationResult`.
+* **Cấu hình & Đánh giá (`src/optimization/config.py`, `evaluation.py`)**: `GateOptimizationConfig`, `evaluate_gate_assignment()`, cùng bộ kiểm tra độc lập bên ngoài solver `verify_hard_constraints_independently()`.
+* **Kiểm soát rò rỉ dữ liệu & Holdout (`src/data/access_guard.py`, `temporal_protocol.py`)**: `assert_data_access_allowed()` bảo vệ chính sách phân hoạch theo thời gian và cách ly dữ liệu holdout năm **2024**.
+* **Hợp đồng lượt bay & phân phối (`src/contracts/`)**: `FlightLeg`, `TurnPair`, `LegDirection`, `PredictiveDistribution` (`NGBoostStudentTDistribution`, `GaussianResidualDistribution`, `EmpiricalDistribution`, `QuantilePredictiveDistribution`).
+* **Các bộ giải phân cổng (`src/optimization/solvers/`, `src/optimization/sa/`)**: `DeterministicGreedyGateSolver`, `CPSatGateSolver` (Google OR-Tools), `SimulatedAnnealingGateSolver`, `HybridGateSolver`.
+
+---
+
+## Cấu trúc thư mục
+
+```text
+aeolus-gate-optimization/
+├── src/                        # Engine lõi: data, features, models, dependence, simulation, optimization, evaluation, audit, pipeline
+│   ├── contracts/              # Hợp đồng dữ liệu chuyến bay, lượt quay đầu và phân phối xác suất
+│   ├── data/                   # Nạp dữ liệu, chuẩn hóa múi giờ, kiểm tra rò rỉ và access guard
+│   ├── features/               # Sinh đặc trưng bảng an toàn trước mốc T-2h cho Arrival và Departure
+│   ├── models/                 # Định nghĩa mô hình điểm, phân vị, xác suất (NGBoost Student-T, XGBoost, Ridge)
+│   ├── dependence/             # Lấy mẫu đồng thời: Independent (D0), Scenario Block (D1), Gaussian Copula (D2)
+│   ├── simulation/             # DualTurnEngine, NativeDualCorePipeline, tổng hợp lượt và Monte Carlo
+│   ├── optimization/           # Domain, adapter, evaluator, waiting mode và 4 bộ giải (Greedy, CP-SAT, SA, Hybrid)
+│   ├── evaluation/             # Đánh giá CRPS/NLL/MAE/Brier, so sánh hạ nguồn và độ bền vững
+│   ├── audit/                  # Kiểm toán giao thức, độ tươi mới artifact và kiểm tra hợp đồng
+│   └── pipeline/               # Runner huấn luyện, thực nghiệm, xác minh và đóng gói profile đề cương
+├── web_dashboard/              # Ứng dụng web chính (FastAPI backend + React/TypeScript frontend)
+│   ├── app.py                  # FastAPI server và toàn bộ REST API endpoints
+│   ├── normalization.py        # Kiểm tra file Parquet, ánh xạ alias cột BTS, lọc ATL và chuẩn hóa múi giờ
+│   ├── pipeline.py             # Điều phối suy luận, ghép lượt, mô phỏng, giải tối ưu và xác minh kết quả
+│   ├── thesis_profile.py       # Nạp, xác minh SHA-256 và giải thích TreeSHAP cho profile thesis_xgboost
+│   ├── experiments.py          # Chạy benchmark thuật toán và mô phỏng Monte Carlo
+│   ├── waiting_execution.py    # Chế độ chờ cổng hữu hạn (bounded wait)
+│   └── frontend/               # Ứng dụng React 19 + TypeScript 5.7 + Vite 6 + Vitest
+├── dashboard/                  # Ứng dụng Streamlit độc lập (6 trang + adapters + visualizers Plotly)
+├── artifacts/                  # 25 checkpoint .joblib, 3 model JSON legacy, active_profile.json và bảng benchmark nhỏ
+├── configs/                    # Cấu hình YAML cho pipeline huấn luyện, thực nghiệm và chính sách đặc trưng
+├── data/                       # Dữ liệu demo raw Parquet và các kịch bản mô phỏng đã xử lý
+├── scripts/                    # Launcher Windows (start_web_dashboard.cmd/.ps1) và các script nghiên cứu/kiểm thử
+├── tests/                      # Bộ kiểm thử tự động (dashboard, web_dashboard, solver, contracts, audit)
+├── requirements-app.txt        # Entry point cài đặt môi trường ứng dụng đầy đủ (Python 3.11)
+└── pytest.ini                  # Chính sách thu thập test mặc định của pytest
+```
+
+---
+
+## Cài đặt nhanh trên Windows
+
+### Yêu cầu hệ thống
+
+* **Git**
+* **Python 3.11 (64-bit)** — bắt buộc để tương thích nhị phân với các checkpoint đã lưu và đã được kiểm chứng bởi launcher.
+* **Node.js 22+** (kèm `npm`) để cài và build giao diện React.
+* Kết nối Internet cho lần chạy `-Setup` đầu tiên. Sau khi cài Python/Node.js, mở lại PowerShell để cập nhật `PATH`.
+
+### Cài đặt và khởi chạy lần đầu
 
 ```powershell
-git clone --depth 1 --branch release/dashboard-portable-20261022 https://github.com/KLTN-PTB/aeolus-gate-optimization.git
+git clone --depth 1 https://github.com/KLTN-PTB/aeolus-gate-optimization.git
 cd aeolus-gate-optimization
 .\scripts\start_web_dashboard.cmd -Setup
 ```
 
-`--depth 1` chỉ tải phiên bản mới nhất, tránh tải các báo cáo và artifact lớn còn
-trong lịch sử Git. Lệnh setup tạo `.venv` nếu chưa có, kiểm tra Python 3.11, cài
-thư viện từ [requirements-app.txt](requirements-app.txt), kiểm tra dependency,
-xác minh checkpoint, cài frontend bằng `npm ci` và build giao diện. Sau đó lệnh
-khởi động server tại **http://127.0.0.1:8000**.
+> [!TIP]
+> Cờ `--depth 1` chỉ tải bản mới nhất trên nhánh `main`, tránh tải các file lịch sử lớn trong lịch sử Git.
 
-Tự nhập URL vào trình duyệt. Launcher không tự mở trình duyệt, notebook hoặc
-trình soạn thảo. Giữ terminal hoạt động khi dùng dashboard; nhấn **Ctrl+C** để dừng.
+Lệnh `-Setup` tự động thực hiện tuần tự:
+1. Tạo môi trường ảo `.venv` bằng Python 3.11 (64-bit) nếu chưa tồn tại.
+2. Cài đặt thư viện từ [requirements-app.txt](requirements-app.txt) và kiểm tra xung đột bằng `pip check`.
+3. Xác minh khả năng nạp checkpoint legacy (`NativeDualCorePipeline().load_and_verify_models()`) và kiểm tra tính toàn vẹn SHA-256 của profile đề cương (`validate_release()`).
+4. Cài đặt gói frontend bằng `npm ci` và build giao diện vào `web_dashboard/frontend/dist/`.
+5. Khởi chạy server tại **`http://127.0.0.1:8000`**.
 
-Các lần chạy tiếp theo, tại thư mục gốc dự án:
+Mở trình duyệt và truy cập `http://127.0.0.1:8000` (launcher không tự mở trình duyệt, notebook hay trình soạn thảo). Giữ cửa sổ terminal chạy khi sử dụng; nhấn `Ctrl+C` để dừng.
 
-```powershell
-.\scripts\start_web_dashboard.cmd
-```
+### Các tùy chọn dòng lệnh của launcher
 
-Sau khi pull bản cập nhật trên nhánh này, đồng bộ lại môi trường và giao diện:
+| Lệnh | Hành vi |
+| :--- | :--- |
+| `.\scripts\start_web_dashboard.cmd` | Kiểm tra môi trường và profile đề cương, sau đó chạy server (tự build frontend nếu chưa có `dist/`). |
+| `.\scripts\start_web_dashboard.cmd -Setup` | Cài/cập nhật toàn bộ dependency Python & Node, xác minh checkpoint, build frontend và chạy server. |
+| `.\scripts\start_web_dashboard.cmd -Build` | Build lại giao diện React và khởi chạy server mà không cài lại thư viện Python. |
+| `.\scripts\start_web_dashboard.cmd -Check` | Kiểm tra chỉ-đọc: Python 3.11, dependency, checkpoint và frontend build rồi thoát (không khởi động server). |
+| `.\scripts\start_web_dashboard.cmd -Port 8001` | Khởi chạy web dashboard ở cổng thay thế khi cổng `8000` đang bận. |
+
+> [!IMPORTANT]
+> Chạy `-Check` độc lập, **không ghép** với `-Setup` hoặc `-Build`. Nên gọi [start_web_dashboard.cmd](scripts/start_web_dashboard.cmd) thay vì mở trực tiếp file `.ps1` để tránh Windows mở script bằng trình soạn thảo.
+
+Khi cập nhật mã nguồn mới nhất từ Git:
 
 ```powershell
 git pull --ff-only
 .\scripts\start_web_dashboard.cmd -Setup
 ```
 
-### Các tùy chọn launcher
+---
 
-| Lệnh | Hành vi |
-| --- | --- |
-| `.\scripts\start_web_dashboard.cmd` | Kiểm tra môi trường và profile đề cương, sau đó chạy server; build nếu chưa có frontend. |
-| `.\scripts\start_web_dashboard.cmd -Setup` | Cài/cập nhật dependency, xác minh model, build frontend và chạy server. |
-| `.\scripts\start_web_dashboard.cmd -Build` | Build lại frontend và chạy server; không cập nhật toàn bộ thư viện Python. |
-| `.\scripts\start_web_dashboard.cmd -Check` | Kiểm tra Python, dependency, profile và frontend đã build rồi thoát; không cài đặt, build hoặc chạy server. |
-| `.\scripts\start_web_dashboard.cmd -Port 8001` | Chạy web tại cổng 8001 khi cổng 8000 đang bận. |
+## Hướng dẫn chạy demo Web Dashboard
 
-Chạy `-Check` riêng, không ghép với `-Setup` hoặc `-Build`. Ưu tiên launcher
-`.cmd`: file này gọi PowerShell trực tiếp, tránh Windows mở `.ps1` bằng ứng dụng
-được gán cho loại file đó.
+1. Mở trang **Tổng quan** tại `http://127.0.0.1:8000` và tải lên file demo có sẵn:
+   [data/raw/ATL_20260701_02_schedule_raw.parquet](data/raw/ATL_20260701_02_schedule_raw.parquet)
+   *(hoặc tải file lịch mẫu ngay từ nút trên giao diện qua `/api/example.parquet`)*.
+2. Xem báo cáo kiểm tra đầu vào, chọn ngày vận hành **`2026-07-01`** (theo múi giờ `America/New_York`).
+3. Thử luồng nhanh đầu tiên với **150 cổng chính**, **30 bãi xa** và bộ giải **Greedy** *(mặc định ban đầu của form là `150` cổng chính, `0` bãi xa và `CP-SAT`)*.
+4. Để dùng bộ mô hình đề cương mới, nhấn **Chọn nhanh · Đề cương XGBoost + chờ cổng** (chỉ đổi `model_profile` sang `thesis_xgboost` và `gate_time_mode` sang `bounded_wait`, giữ nguyên các thông số sức chứa khác).
+5. Chạy pipeline để xem dự báo độ trễ, giải thích TreeSHAP và biểu đồ Gantt phân cổng. Luôn đọc kết quả cùng trạng thái kiểm định ràng buộc độc lập.
+6. Sau khi có kết quả run, chuyển sang **So sánh thuật toán** hoặc **Monte Carlo** để chạy thí nghiệm trên cùng tập dữ liệu và cấu hình đã lưu.
 
-## 2. Chạy demo web từ dữ liệu có sẵn
+### Các trang trên Web Dashboard
 
-1. Mở trang **Tổng quan** và tải file
-   [ATL_20260701_02_schedule_raw.parquet](data/raw/ATL_20260701_02_schedule_raw.parquet).
-2. Kiểm tra báo cáo đầu vào, chọn ngày **2026-07-01** theo giờ ATL.
-3. Chọn **150 cổng**, **30 bãi xa** và **Greedy** để thử luồng đầy đủ trước.
-   Cấu hình mặc định ban đầu là 150 cổng, 0 bãi xa và CP-SAT; cần đổi các giá trị
-   này nếu muốn dùng cấu hình demo vừa nêu.
-4. Để dùng profile mới, nhấn **Chọn nhanh · Đề cương XGBoost + chờ cổng**.
-   Nút chỉ đổi profile và chế độ chờ cổng, giữ nguyên các thông số khác trong biểu mẫu.
-5. Chạy pipeline, xem dự báo và lịch phân cổng. Chỉ kết luận khả thi khi kết quả
-   đã qua kiểm tra ràng buộc; thời gian giải và sức chứa có thể ảnh hưởng kết quả.
-6. Khi đã có kết quả, mở **So sánh thuật toán** hoặc **Monte Carlo** để chạy
-   thí nghiệm từ cùng dữ liệu và cấu hình đã lưu.
+| Trang | Chức năng chính |
+| :--- | :--- |
+| **Tổng quan** | Tải file Parquet, kiểm tra chất lượng dữ liệu, cấu hình thông số và kích hoạt pipeline. |
+| **Dự báo độ trễ** | Kết quả dự báo đến/đi, cảnh báo phân loại theo ngưỡng lưu sẵn, bảng đối chiếu model và TreeSHAP. |
+| **Lịch phân cổng** | Biểu đồ Gantt, bảng phân cổng chi tiết, lượt chiếm dụng cổng và chẩn đoán sức chứa. |
+| **So sánh thuật toán** | Đánh giá song song **Greedy**, **CP-SAT**, **SA** và **Hybrid** trên cùng bài toán. |
+| **Monte Carlo** | Kiểm định độ bền vững lịch cố định so với phân cổng lại qua 10–1.000 kịch bản biến động. |
 
-| Trang web | Nội dung |
-| --- | --- |
-| Tổng quan | Tải dữ liệu, kiểm tra đầu vào, cấu hình và chạy pipeline. |
-| Dự báo độ trễ | Dự báo chuyến đến/đi, kết quả phân loại, bảng tham chiếu model và SHAP. |
-| Lịch phân cổng | Gantt, bảng phân cổng, lượt chiếm dụng và chẩn đoán sức chứa. |
-| So sánh thuật toán | Đánh giá Greedy, CP-SAT, SA và Hybrid trên cùng đầu vào. |
-| Monte Carlo | Đánh giá lịch cố định và phân cổng lại qua các kịch bản biến động. |
+> [!WARNING]
+> File raw đi kèm chỉ bao phủ ngày khởi hành `01–02/07/2026` nên không phản ánh đầy đủ chuỗi quay đầu xuyên ngày trước/sau. **Không dùng** các file kịch bản đã xử lý trong `data/simulation/` để upload như file raw lên Web Dashboard.
 
-Giao diện cũng cung cấp file lịch minh họa để tải xuống. File raw đi kèm chỉ bao
-phủ ngày khởi hành 01–02/07/2026, nên không đại diện cho toàn bộ chuỗi quay đầu
-qua các ngày trước/sau. Không dùng các file kịch bản đã xử lý trong
-`data/simulation/` làm file raw để upload lên dashboard web.
+---
 
-## 3. Định dạng dữ liệu đầu vào
+## Hợp đồng dữ liệu đầu vào
 
-Web nhận một file Parquet tổng hợp hoặc hai file Parquet đến/đi. Mỗi file cần
-các cột lịch bay sau; bộ đọc cũng hỗ trợ các tên tương đương BTS có trong mã chuẩn hóa.
+Web Dashboard hỗ trợ tải lên **1 file Parquet tổng hợp** hoặc **2 file Parquet tách riêng chuyến đến/đi**. Bộ đọc ([web_dashboard/normalization.py](web_dashboard/normalization.py)) hỗ trợ chuẩn hóa tên cột tương đương theo chuẩn BTS:
 
-| Cột | Ý nghĩa |
-| --- | --- |
-| `FL_DATE` | Ngày khởi hành theo lịch tại sân bay xuất phát, dạng `YYYY-MM-DD`. |
-| `OP_CARRIER` | Mã hãng khai thác. |
-| `OP_CARRIER_FL_NUM` | Số hiệu chuyến bay. |
-| `ORIGIN`, `DEST` | Mã sân bay xuất phát và đến. |
-| `CRS_DEP_TIME`, `CRS_ARR_TIME` | Giờ khởi hành/đến theo lịch tại sân bay tương ứng, dạng HHMM. |
-| `CRS_ELAPSED_TIME` | Thời lượng bay theo lịch, tính bằng phút. |
+| Cột | Bắt buộc | Ý nghĩa |
+| :--- | :---: | :--- |
+| `FL_DATE` | Có | Ngày khởi hành theo lịch tại sân bay xuất phát (`YYYY-MM-DD`). |
+| `OP_CARRIER` | Có | Mã hãng hàng không khai thác. |
+| `OP_CARRIER_FL_NUM` | Có | Số hiệu chuyến bay. |
+| `ORIGIN`, `DEST` | Có | Mã sân bay xuất phát và sân bay đến. |
+| `CRS_DEP_TIME`, `CRS_ARR_TIME` | Có | Giờ khởi hành / giờ đến theo lịch tại sân bay tương ứng (dạng `HHMM`). |
+| `CRS_ELAPSED_TIME` | Có | Thời lượng bay theo lịch (phút). |
+| `TAIL_NUM` | Tùy chọn | Số đuôi tàu bay để ghép cặp `ARR → DEP` cùng tàu (`INFERRED_PAIR`). |
+| `ARR_DELAY`, `DEP_DELAY` | Tùy chọn | Chỉ dùng đối chiếu hậu kiểm nếu có; **tuyệt đối không đưa vào suy luận hay ghép chuyến**. |
 
-`TAIL_NUM` là cột tùy chọn phục vụ ghép lượt đến–đi cùng tàu bay. Các cột
-`ARR_DELAY` và `DEP_DELAY` chỉ dùng đối chiếu kết quả nếu có, không làm đầu vào
-dự báo hoặc căn cứ ghép chuyến. Thiếu số đuôi có thể làm tăng số lượt chiếm dụng
-dùng thời gian giả định; ghép từ lịch không đồng nghĩa với chuỗi vận hành đã xác thực.
+### Giới hạn & Chính sách quản trị dữ liệu
 
-Tổng dung lượng upload tối đa là **500 MiB**; mỗi file không quá **5 triệu dòng**
-và **2 GiB dữ liệu giải nén**. Ngày được chọn có tối đa **3.000 lượt bay ATL**.
-Các dòng ngoài ATL được thống kê riêng. Lỗi ở dòng ATL phải được xử lý theo báo
-cáo kiểm tra trước khi chạy; ứng dụng không tự bỏ âm thầm các dòng lỗi này.
+* **Dung lượng & Quy mô**: Tổng dung lượng upload tối đa **500 MiB**; mỗi file không quá **5 triệu dòng** và **2 GiB** dữ liệu giải nén; mỗi ngày vận hành tối đa **3.000 lượt bay ATL**.
+* **Múi giờ & Ghép lượt**: Mọi mốc thời gian được quy đổi về **`America/New_York`** (có xử lý DST). Các cặp ghép cùng `TAIL_NUM` có thời gian đỗ dài hơn **240 phút** sẽ được tách thành hai phiên (trả khách khi đến và đón khách trước khi đi) để mô phỏng việc kéo tàu ra bãi và tránh chiếm cổng ảo.
+* **Chính sách cách ly Holdout 2024**: Mọi dữ liệu thuộc năm **2024** đều bị từ chối ở tầng kiểm tra cấu hình (`RunRequest`) nhằm tuân thủ nghiêm ngặt chính sách holdout khoa học của dự án.
+* **Minh bạch lỗi**: Các chuyến ngoài ATL được tách thống kê riêng; các dòng ATL bị lỗi được báo cáo rõ ràng để người dùng xử lý, ứng dụng không âm thầm loại bỏ.
 
-Ngày vận hành và trục thời gian được hiển thị theo **America/New_York**, có tính
-đến thay đổi giờ mùa hè. Dữ liệu năm **2024 bị cách ly** theo chính sách holdout
-của dự án và không được nạp cho demo.
+---
 
-## 4. Mô hình và thông số phân cổng
+## Hai profile mô hình & Giải thích TreeSHAP
 
-### Hai profile dự báo
+Dự án đóng gói sẵn hai profile dự báo, được quản lý và xác minh qua [artifacts/thesis_completion/active_profile.json](artifacts/thesis_completion/active_profile.json):
 
-| Profile | Vai trò |
-| --- | --- |
-| Native hiện có (`legacy_native`) | Profile mặc định; dùng NGBoost cho chuyến đến và XGBoost cho chuyến đi. |
-| Đề cương · XGBoost (`thesis_xgboost`) | Dùng 4 checkpoint XGBoost: phân loại và hồi quy cho cả chuyến đến lẫn chuyến đi; kèm 2 ngân hàng sai số cho Monte Carlo. |
+| Profile | Mã định danh | Thành phần mô hình | Nguồn biến động Monte Carlo |
+| :--- | :--- | :--- | :--- |
+| **Native hiện có** *(mặc định)* | `legacy_native` | **NGBoost Student-T** cho chuyến đến (`DEST=ATL`) + **XGBoost** cho chuyến đi (`ORIGIN=ATL`). | Lấy mẫu phân phối Student-T cho chuyến đến, giữ dự báo điểm cho chuyến đi. |
+| **Đề cương · XGBoost** | `thesis_xgboost` (`full_20261022`) | **4 checkpoint XGBoost**: phân loại & hồi quy cho cả chuyến đến và chuyến đi + **2 ngân hàng sai số** (`arrival_residuals.joblib`, `departure_residuals.joblib`). | Lấy mẫu sai số đến/đi từ ngân hàng sai số dự đoán ngoài mẫu theo thời gian. |
 
-Nhánh chứa **25 file `.joblib`**: 19 checkpoint/preprocessor legacy và 6 file của
-profile đề cương; ngoài ra có các model legacy dạng JSON. File
-[active_profile.json](artifacts/thesis_completion/active_profile.json) ghi đường
-dẫn, SHA-256, ngưỡng phân loại và số liệu tham chiếu của profile mới. Setup xác
-minh các checkpoint cần thiết và khả năng nạp model trên CPU.
+### Quy tắc ngưỡng phân loại & TreeSHAP (`thesis_xgboost`)
 
-Với profile đề cương, cảnh báo trễ ≥15 phút dùng xác suất và ngưỡng đã lưu của
-từng model; không mặc định lấy ngưỡng 0,5 hoặc thay bằng phép so sánh số phút trễ
-hồi quy. Bảng so sánh 16 model là **kết quả đánh giá lịch sử năm 2023**, không
-phải điểm đánh giá của file vừa upload; ngưỡng được chọn từ dự đoán ngoài mẫu
-theo thời gian của năm 2022.
+* **Ngưỡng cảnh báo trễ ≥ 15 phút**: Sử dụng xác suất hiệu chuẩn và ngưỡng riêng đã chọn từ dự đoán ngoài mẫu năm 2022 (`0.2120` cho chuyến đến, `0.2124` cho chuyến đi) — **không** mặc định dùng ngưỡng `0.5` và không thay bằng so sánh phút trễ hồi quy.
+* **Bảng đối chiếu 16 mô hình**: Hiển thị kết quả đánh giá lịch sử trên tập kiểm định **năm 2023**, không phải điểm đánh giá của file người dùng vừa upload.
+* **Giải thích TreeSHAP**: Tính trực tiếp trên các checkpoint XGBoost của profile đề cương (hồi quy giải thích theo phút trễ có dấu; phân loại giải thích theo log-odds trước hiệu chỉnh xác suất).
 
-TreeSHAP theo từng chuyến giải thích checkpoint XGBoost của profile đề cương.
-Hồi quy được giải thích bằng phút trễ có dấu; phân loại được giải thích bằng
-log-odds gốc trước hiệu chỉnh xác suất. SHAP toàn cục và SHAP từng chuyến có phạm
-vi khác nhau, không thể dùng làm bằng chứng về độ chính xác trên dữ liệu mới.
+---
 
-### Thời gian và sức chứa
+## Tối ưu hóa phân cổng, Benchmark & Monte Carlo
 
-- **Buffer (thời gian đệm):** khoảng thời gian sau khi tàu rời cổng trước khi
-  cổng được giải phóng cho lượt kế tiếp. Mặc định 15 phút; đây không phải thời
-  gian chờ tìm cổng.
-- **Quay đầu tối thiểu:** thời gian phục vụ tối thiểu giữa lượt đến và đi, mặc
-  định 45 phút. **Dwell chuyến lẻ** là thời gian chiếm dụng giả định khi thiếu
-  lượt ghép, mặc định 60 phút và phải lớn hơn hoặc bằng thời gian quay đầu tối thiểu.
-- **Chờ cổng hữu hạn:** cho phép dịch cả giờ vào và ra cổng, giữ thời gian phục
-  vụ và buffer; mặc định chờ tối đa 30 phút. Lượt chỉ có chuyến đi không được chờ.
-  Trọng số mặc định: 1 điểm/phút chờ, 10 điểm/đổi cổng và 200 điểm/dùng bãi xa.
-- **Sức chứa:** các quy mô có sẵn là 150, 50 và 20 cổng; dùng Tùy chỉnh để nhập
-  số khác. Bãi xa là nguồn lực hữu hạn; mặc định 0 vị trí. Dùng bãi xa không
-  đồng nghĩa với việc ứng dụng mô phỏng kéo tàu trở lại cổng.
+### Thông số bài toán phân cổng (`web_dashboard/contracts.py`)
 
-## 5. So sánh thuật toán và Monte Carlo
+| Nhóm tham số | Tham số | Mặc định | Miền hợp lệ / Ghi chú |
+| :--- | :--- | :---: | :--- |
+| **Sức chứa** | Quy mô (`preset`) / Cổng chính (`contact_gates`) | `large` (`150`) | Sẵn có: `150` / `50` / `20`, hoặc `custom` (`1–300`). |
+| **Sức chứa** | Bãi xa hữu hạn (`remote_gates`) | `0` | `0–100` vị trí (không mô phỏng kéo tàu ngược lại cổng). |
+| **Thời gian** | Quay đầu tối thiểu (`min_turnaround_min`) | `45` phút | `15–180` phút giữa lượt đến và lượt đi ghép cặp. |
+| **Thời gian** | Chiếm dụng chuyến lẻ (`default_dwell_min`) | `60` phút | `15–720` phút, bắt buộc `≥ min_turnaround_min`. |
+| **Thời gian** | Thời gian đệm (`buffer_min`) | `15` phút | `0–120` phút sau khi tàu rời cổng trước lượt kế tiếp. |
+| **Chờ cổng hữu hạn** | Chế độ (`gate_time_mode`) / Chờ tối đa | `fixed` / `30` phút | Khi bật `bounded_wait`: dịch đồng thời giờ vào & ra cổng (`0–120` phút); lượt chỉ có chuyến đi không được chờ. |
+| **Trọng số mục tiêu** | Chờ cổng / Đổi cổng / Dùng bãi xa | `1` / `10` / `200` | Điểm phạt trên mỗi phút chờ, mỗi lần đổi cổng và mỗi lượt dùng bãi xa. |
+| **Bộ giải** | Solver & Giới hạn thời gian (`time_limit_sec`) | `cpsat` / `30` giây | Pipeline: `cpsat`, `greedy`, `hybrid` (`1–120` giây, bật `greedy_fallback` mặc định). |
 
-Pipeline chính có Greedy, CP-SAT và Hybrid; SA độc lập nằm trong trang so sánh.
-Giới hạn tìm kiếm pipeline mặc định 30 giây. Ngân sách thí nghiệm cho từng lượt
-có thể đặt từ 1 đến 120 giây; đây không phải tổng thời gian của toàn thí nghiệm.
-Khởi động tiến trình, chuẩn bị dữ liệu và xuất kết quả cũng góp vào thời gian chờ.
-Chạm giới hạn tìm kiếm vẫn có thể có nghiệm khả thi; cần đọc trạng thái, nguồn
-nghiệm và kết quả kiểm chứng. Nghiệm khả thi chưa nhất thiết đã được chứng minh tối ưu.
+### Thí nghiệm Benchmark & Monte Carlo
 
-| Chế độ | Benchmark | Monte Carlo |
-| --- | --- | --- |
-| Chạy nhanh | Mặc định 5 giây/lượt. | Mặc định 20 kịch bản, 2 giây/lượt. |
-| Nghiên cứu | Mặc định 5 seed, 30 giây/lượt. | Mặc định 500 kịch bản, 5 giây/lượt. |
+| Chế độ (`mode`) | So sánh thuật toán (`benchmark`) | Mô phỏng Monte Carlo (`montecarlo`) |
+| :--- | :--- | :--- |
+| **Chạy nhanh (`quick`)** | Mặc định **5 giây/lượt** (4 thuật toán: `greedy`, `cpsat`, `sa`, `hybrid`). | Mặc định **20 kịch bản**, **2 giây/lượt**. |
+| **Nghiên cứu (`research`)** | Mặc định **5 seed**, **30 giây/lượt**. | Mặc định **500 kịch bản**, **5 giây/lượt** (hỗ trợ `10–1.000` kịch bản). |
 
-Monte Carlo hỗ trợ 10–1.000 kịch bản. Trong benchmark, CP-SAT tắt fallback;
-SA tính cả bước tạo nghiệm Greedy ban đầu, còn Hybrid tính cả hai giai đoạn.
-Đọc chi phí cùng tỷ lệ khả thi, ngân sách và số lượt đã hoàn thành.
+* Trong benchmark, **CP-SAT tắt fallback**; **SA** tính gộp bước tạo nghiệm Greedy khởi tạo; **Hybrid** tính gộp cả hai pha.
+* Trong Monte Carlo:
+  * **Lịch cố định (Fixed Plan)**: Giữ nguyên cổng và phút chờ của lịch ban đầu rồi đánh giá dưới biến động — phản ánh độ vững của lịch, không chạy lại solver.
+  * **Phân cổng lại (Recourse / Re-assignment)**: Giải lại với toàn bộ thông tin kịch bản đã biết (đánh giá hồi cứu). Chi phí rủi ro của lịch cố định và chi phí quyết định khi phân cổng lại khác bản chất, không so sánh trực tiếp một-một.
+* Các tác vụ nặng chạy độc lập ở backend worker và hỗ trợ **Dừng và lưu** (`/cancel`) hoặc **Tiếp tục phần còn lại** (`/resume`).
 
-- **Lịch cố định:** giữ cổng và số phút chờ của lịch ban đầu, rồi đánh giá dưới
-  biến động. Nhóm này không chạy lại solver; tỷ lệ khả thi phản ánh độ vững của lịch.
-- **Phân cổng lại:** giải lại với thông tin toàn kịch bản đã biết. Đây là đánh
-  giá hồi cứu, không phải cam kết về một hệ thống ra quyết định trực tuyến.
-- Chi phí rủi ro của lịch cố định và chi phí quyết định khi phân cổng lại có ý
-  nghĩa khác nhau; không xếp hạng chung chỉ bằng cách so trực tiếp hai con số.
+---
 
-Profile đề cương lấy mẫu sai số đến/đi từ ngân hàng sai số dự đoán ngoài mẫu theo
-thời gian; profile legacy dùng biến động đến Student-t và giữ dự báo điểm chuyến
-đi. Các thuật toán trong cùng thí nghiệm dùng chung kịch bản. Chế độ nghiên cứu
-có thể mất nhiều thời gian; dùng **Dừng và lưu** hoặc **Tiếp tục phần còn lại**.
-Đổi trang hoặc tải lại trình duyệt không tự dừng tác vụ backend.
+## API Backend & Giao diện Streamlit
 
-## 6. Dashboard Streamlit và tài liệu thiết kế
+### Các nhóm REST API chính (`web_dashboard/app.py`)
 
-Sau khi setup hoàn tất, mở terminal khác tại thư mục gốc dự án:
+| Nhóm | Endpoints tiêu biểu |
+| :--- | :--- |
+| **Hệ thống & Profile** | `GET /api/health`, `GET /api/airport-profiles`, `GET /api/model-profiles`, `GET /api/model-comparison`, `GET /api/example.parquet` |
+| **Dữ liệu đầu vào** | `POST /api/datasets`, `GET /api/datasets/{dataset_id}` |
+| **Pipeline & Giải thích** | `POST /api/runs`, `GET /api/runs`, `GET /api/runs/{run_id}`, `GET /api/runs/{run_id}/results`, `GET /api/runs/{run_id}/explanation/{flight_id}`, `GET /api/runs/{run_id}/exports/{kind}` |
+| **Thí nghiệm** | `POST /api/runs/{run_id}/experiments`, `GET /api/experiments/{eid}`, `GET /api/experiments/{eid}/results`, `POST /api/experiments/{eid}/cancel`, `POST /api/experiments/{eid}/resume`, `GET /api/experiments/{eid}/exports/{kind}` |
+
+### Giao diện Streamlit độc lập (`dashboard/`)
+
+Sau khi đã chạy `-Setup`, mở terminal mới tại thư mục gốc dự án để khởi chạy Streamlit tại **`http://127.0.0.1:8501`** (chạy độc lập với Web Dashboard ở cổng `8000`):
 
 ```powershell
 .\.venv\Scripts\streamlit.exe run dashboard/app.py --server.headless true
 ```
 
-Tự mở **http://127.0.0.1:8501**. Streamlit chạy riêng với web ở cổng 8000;
-`--server.headless true` ngăn Streamlit tự mở trình duyệt. Hai dashboard không
-tự khởi động lẫn nhau.
+Streamlit gồm **6 trang phân tích**:
+1. `page_01_control_tower.py` — Control Tower tổng quan kịch bản.
+2. `page_02_flight_intelligence.py` — Phân tích chuyến bay và độ trễ.
+3. `page_03_gate_operations.py` — Vận hành cổng và biểu đồ Gantt.
+4. `page_04_optimization_lab.py` — Phòng thí nghiệm so sánh thuật toán tối ưu.
+5. `page_05_robustness_lab.py` — Kiểm định độ bền vững Monte Carlo.
+6. `page_06_thesis_profile.py` — Theo dõi và kiểm chứng profile đề cương.
 
-Các kịch bản gồm lịch mặc định 120 lượt, kịch bản 85 lượt, 30 lượt quay đầu
-dual-core, stress 1.500 lượt/50 cổng và lịch sử BTS 01/07/2026 gồm 750 lượt đến
-và 750 lượt đi, ghép thành 750 lượt quay đầu/150 cổng. Kịch bản lịch sử sử dụng
-thời gian thực tế để tái hiện, không được xem là kết quả dự báo cho năm 2026.
-Các file kịch bản đã xử lý nằm trong `data/simulation/` và các bảng demo được đóng gói.
+Các kịch bản có sẵn bao gồm lịch mặc định 120 lượt, kịch bản 85 lượt, 30 lượt quay đầu dual-core, stress test **1.500 lượt / 50 cổng** (`SCEN_2023_STRESS_1500_50.parquet`) và kịch bản tái hiện lịch sử BTS `01/07/2026` gồm 750 lượt đến + 750 lượt đi / 150 cổng (`SCEN_2026_07_01_1500_MOVEMENTS_150_GATES.parquet`, sử dụng thời gian thực tế để tái hiện, không xem là dự báo cho năm 2026).
 
-[HTML wireframe](dashboard/Dashboard%20Wireframes%20-%20Flight%20Delay%20%26%20Gate%20Reassignment.html)
-là bản tham khảo thiết kế đóng gói, không phải ứng dụng web hiện hành. Khởi động
-dashboard bằng launcher thay vì mở file HTML này.
+> [!NOTE]
+> File [Dashboard Wireframes HTML](dashboard/Dashboard%20Wireframes%20-%20Flight%20Delay%20%26%20Gate%20Reassignment.html) là tài liệu thiết kế tham khảo được đóng gói kèm repo, **không phải** ứng dụng chạy thực tế.
 
-## 7. Dependency, kết quả và kiểm thử
+---
 
-| File dependency | Cách sử dụng |
-| --- | --- |
-| `requirements-app.txt` | Đầu vào setup; môi trường đầy đủ cho web, Streamlit, model và solver. |
-| `requirements.txt` | Bộ thư viện nền được file ứng dụng và các luồng nghiên cứu sử dụng. |
-| `requirements-web.txt` | Dependency web bổ sung; không phải môi trường ML đầy đủ khi cài riêng. |
-| `requirements-dashboard.txt` | Dependency giao diện Streamlit/Plotly; không đủ để thay setup toàn ứng dụng. |
-| `requirements-binary.txt`, `requirements-binary-v3.txt` | Môi trường cho các luồng nghiên cứu cải thiện phân loại; không cần cài riêng để chạy dashboard. |
+## Phụ thuộc, Kiểm thử & Xác minh
 
-Các nguồn huấn luyện đã đóng băng được giữ nguyên. Mã nghiên cứu còn trong nhánh
-không có nghĩa toàn bộ dữ liệu và artifact để tái lập nghiên cứu đã được đóng gói.
+### Hệ thống file `requirements*.txt`
 
-Dữ liệu chuẩn hóa, metadata SQLite, lượt chạy và thí nghiệm mới được lưu cục bộ
-trong `artifacts/web_dashboard/`, đã được Git bỏ qua. Dùng các nút xuất trên giao
-diện để tải manifest, bảng dữ liệu hoặc ZIP kết quả. ZIP do người dùng xuất khi
-chạy là kết quả cục bộ, không phải ZIP có sẵn trong mã nguồn phát hành.
+| File | Mục đích |
+| :--- | :--- |
+| [requirements-app.txt](requirements-app.txt) | **Khuyến nghị cho ứng dụng** — môi trường đầy đủ cho Web, Streamlit, model (XGBoost, LightGBM, NGBoost, SHAP) và solver (OR-Tools). |
+| [requirements.txt](requirements.txt) | Bộ thư viện lõi dùng chung cho nghiên cứu và ứng dụng. |
+| [requirements-web.txt](requirements-web.txt) | Phụ thuộc riêng cho FastAPI/Uvicorn (không đủ bộ ML khi cài độc lập). |
+| [requirements-dashboard.txt](requirements-dashboard.txt) | Phụ thuộc riêng cho Streamlit/Plotly (không thay thế `requirements-app.txt`). |
+| [requirements-binary.txt](requirements-binary.txt), [requirements-binary-v3.txt](requirements-binary-v3.txt) | Môi trường lịch sử cho các nhánh nghiên cứu phân loại nhị phân. |
 
-Kiểm thử phần dashboard từ thư mục gốc:
+### Chạy kiểm thử tự động
+
+Kiểm thử backend Web Dashboard và Streamlit từ thư mục gốc (chính sách thu thập test nằm trong [pytest.ini](pytest.ini)):
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests/web_dashboard tests/dashboard -q
 ```
 
-Kiểm thử và build frontend từ thư mục frontend, sau khi đã setup:
+Kiểm thử và build giao diện React (Vitest + TypeScript + Vite):
 
 ```powershell
-cd web_dashboard/frontend
+cd web_dashboard\frontend
 npm.cmd test
 npm.cmd run build
 ```
 
-Bộ kiểm thử nghiên cứu toàn dự án có thể cần các dữ liệu/báo cáo không thuộc bản
-phát hành. Các lệnh trên dành cho phạm vi dashboard; không dùng chúng để tuyên
-bố đã tái lập toàn bộ kết quả nghiên cứu.
+> [!NOTE]
+> Dữ liệu cục bộ phát sinh khi sử dụng web (dữ liệu chuẩn hóa, SQLite metadata, lượt chạy và file ZIP xuất ra) được lưu trong `artifacts/web_dashboard/` và đã được `.gitignore` loại trừ khỏi Git. Các lệnh test trên dành cho phạm vi ứng dụng dashboard; toàn bộ bộ test nghiên cứu có thể yêu cầu dữ liệu lịch sử chưa đóng gói trong nhánh phát hành.
 
-## 8. Xử lý sự cố
+---
 
-| Hiện tượng | Cách xử lý |
-| --- | --- |
-| Không tìm thấy Python phù hợp hoặc `.venv` dùng sai phiên bản | Cài Python 3.11 64-bit, mở lại PowerShell và kiểm tra phiên bản môi trường trước khi setup lại. Launcher không tự thay môi trường đã có bằng một phiên bản Python khác. |
-| Thiếu dependency | Chạy lại launcher với `-Setup` tại thư mục gốc dự án; không chỉ cài riêng dependency giao diện. |
-| Thiếu checkpoint hoặc sai SHA-256 | Kiểm tra đang dùng đúng nhánh phát hành và khôi phục file đúng từ Git. Không đổi hash hoặc huấn luyện lại để bỏ qua kiểm tra. |
-| Mở `.ps1` lại hiện trình soạn thảo | Dùng `.\scripts\start_web_dashboard.cmd` trong terminal. |
-| Cổng 8000 đã được dùng | Thêm `-Port 8001`, rồi truy cập đúng URL mà terminal in ra. |
-| Giao diện cũ sau khi pull | Dừng server, chạy lại `-Setup` để đồng bộ dependency và build; nếu chỉ sửa frontend, dùng `-Build`. Sau đó tải lại trang. |
-| `-Check` báo chưa có frontend | Chạy `-Setup` hoặc `-Build` trước; `-Check` không tự tạo bản build. |
-| Không tải được file Parquet | Xem báo cáo đầu vào, kiểm tra cột bắt buộc, giới hạn dung lượng, ngày được chọn và định dạng raw. |
-| Solver chạm giới hạn hoặc chưa có nghiệm | Xem chẩn đoán sức chứa, buffer, mức chờ, nguồn nghiệm và ngân sách; thử Greedy để kiểm tra luồng. Tăng ngân sách không bảo đảm tồn tại nghiệm khả thi. |
+## Xử lý sự cố thường gặp
+
+| Hiện tượng | Cách khắc phục |
+| :--- | :--- |
+| Không tìm thấy Python 3.11 hoặc `.venv` dùng sai phiên bản | Cài đặt **Python 3.11 (64-bit)**, mở lại PowerShell, xóa `.venv` cũ nếu sai phiên bản rồi chạy lại `.\scripts\start_web_dashboard.cmd -Setup`. |
+| Thiếu thư viện / lỗi import | Chạy lại `.\scripts\start_web_dashboard.cmd -Setup` tại thư mục gốc; không chỉ cài riêng `requirements-web.txt` hoặc `requirements-dashboard.txt`. |
+| Thiếu checkpoint hoặc sai mã băm SHA-256 | Xác nhận đang ở đúng nhánh `main` (hoặc `release/dashboard-portable-20261022`) và khôi phục file từ Git; không tự sửa hash. |
+| Mở file `.ps1` bị mở bằng Notepad/Editor | Luôn chạy qua `.\scripts\start_web_dashboard.cmd` trong PowerShell/CMD. |
+| Cổng `8000` đang bị ứng dụng khác chiếm | Chạy `.\scripts\start_web_dashboard.cmd -Port 8001` và truy cập đúng URL in ra trên terminal. |
+| Giao diện hiển thị bản cũ sau khi `git pull` | Dừng server, chạy lại `-Setup` (hoặc `-Build` nếu chỉ đổi frontend) và tải lại trình duyệt. |
+| `-Check` báo chưa có frontend build | Chạy `-Setup` hoặc `-Build` trước; `-Check` chỉ kiểm tra và không tự build. |
+| Upload file Parquet thất bại | Kiểm tra báo cáo đầu vào: đủ 8 cột bắt buộc, đúng định dạng raw, không chọn ngày thuộc năm `2024`, không vượt giới hạn `500 MiB` / `3.000` lượt ATL/ngày. |
+| Solver chạm giới hạn thời gian hoặc chưa tìm thấy nghiệm | Kiểm tra chẩn đoán sức chứa, số bãi xa, thời gian đệm, chế độ chờ cổng và thử **Greedy** để kiểm chứng luồng. Tăng ngân sách thời gian không bảo đảm bài toán quá tải có nghiệm khả thi. |
